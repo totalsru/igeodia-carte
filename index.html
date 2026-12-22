@@ -1,0 +1,558 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Carte DIA — Cadastre</title>
+
+<link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet" />
+<script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+<script src="https://docs.getgrist.com/grist-plugin-api.js"></script>
+
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; width: 100%; }
+  #map { height: 100%; width: 100%; }
+  .maplibregl-popup-content { font-size: 13px; line-height: 1.6; min-width: 180px; padding: 10px 12px; background: rgba(255, 255, 255, 0.88); }
+  .maplibregl-popup-content b { color: #1a5fb4; font-size: 14px; }
+  .popup-commune { color: #666; font-size: 12px; }
+  .controle-cadastre {
+    background: white;
+    padding: 6px 10px;
+    border-radius: 4px;
+    box-shadow: 0 1px 5px rgba(0,0,0,0.4);
+    font-size: 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin: 10px;
+  }
+  .controle-cadastre label {
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0;
+    white-space: nowrap;
+  }
+  .label-zad {
+    color: #5a2d7a;
+    font-weight: 600;
+    font-size: 13px;
+    text-shadow:
+      -1px -1px 0 #fff, 1px -1px 0 #fff,
+      -1px  1px 0 #fff, 1px  1px 0 #fff,
+       0px  1px 0 #fff, 0px -1px 0 #fff,
+       1px  0px 0 #fff, -1px 0px 0 #fff;
+    white-space: nowrap;
+    pointer-events: none; /* le label ne capte jamais de clic */
+  }
+  /* --- Compteur DIA --- */
+  .panneau-stats-control {
+    background: rgba(255, 255, 255, 0.75);
+    padding: 8px 12px;
+    border-radius: 4px;
+    box-shadow: 0 1px 5px rgba(0,0,0,0.3);
+    font-size: 13px;
+    line-height: 1.5;
+    min-width: 190px;
+    margin: 10px;
+  }
+  .panneau-stats-control b {
+    display: block;
+    margin-bottom: 4px;
+    border-bottom: 1px solid rgba(0,0,0,0.15);
+    padding-bottom: 2px;
+    color: #1a1a1a;
+  }
+  .panneau-stats-control .ligne-commune {
+    display: flex;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .panneau-stats-control .pastille {
+    display: inline-block;
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    margin-right: 6px;
+  }
+</style>
+</head>
+<body>
+<div id="map"></div>
+
+<script>
+// ============================================================
+// NOMS DES COLONNES — adapte si besoin
+// ============================================================
+const COL_LAT     = "latitude";
+const COL_LON     = "longitude";
+const COL_TITRE   = "Numero";
+const COL_ADRESSE = "adresse_normalisee";
+const COL_COMMUNE = "Commune";
+const COL_TERRAIN = "Terrain";
+const COL_PRIX    = "Prix";
+const COL_DEPUIS_ANNEE = "Depuis_2026";  // colonne formule Grist : lookup vers Compteurs_DIA.Nombre pour la commune de la ligne
+
+const CENTRE_DEFAUT = [-1.55, 43.38]; // MapLibre attend [lon, lat] — inversé par rapport à Leaflet
+const ZOOM_DEFAUT   = 11;
+
+// --- Suivi de visite (compteur privé, visible uniquement par le propriétaire du document
+// dans la table Visites — voir plus bas la fonction enregistrerVisite) ---
+const TABLE_PARTICIPANTS  = "Participants";
+const TABLE_VISITES       = "Visites";
+const COL_PART_EMAIL      = "Email";
+const COL_PART_NOM        = "Nom";
+const COL_PART_ORGANISME  = "Organisme";
+const COL_VISITE_EMAIL      = "Email";
+const COL_VISITE_NOM        = "Nom";
+const COL_VISITE_ORGANISME  = "Organisme";
+const COL_VISITE_DATE       = "Date_Visite";
+
+// --- Fond de carte vectoriel IGN Géoplateforme, gratuit et sans clé ---
+// "Épuré" est pensé pour la superposition de données (pastel, peu chargé) — exactement ce
+// qu'il faut pour ne pas noyer les marqueurs DIA et le cadastre. "Gris" sert de filet de
+// sécurité si jamais l'URL "épuré" venait à changer ou à être temporairement indisponible.
+const STYLE_FOND_EPURE   = "https://data.geopf.fr/annexes/ressources/vectorTiles/styles/PLAN.IGN/epure.json";
+const STYLE_FOND_SECOURS = "https://data.geopf.fr/annexes/ressources/vectorTiles/styles/PLAN.IGN/gris.json";
+// ============================================================
+
+let map, statsControl;
+let popupOuvert = null;
+let rowIdSelectionne = null;
+let derniersRecords = [];    // mémorise les records reçus
+let cartePromise = null;     // garde-fou anti double-initialisation (initCarte est asynchrone)
+
+// --- Couleur par commune : une teinte distincte par commune, reprise à la fois pour les
+// marqueurs et pour la pastille du panneau de compteurs. À la sélection, on garde la même
+// teinte mais en version plus intense (au lieu de virer au rouge), avec un cercle agrandi.
+const COULEURS_COMMUNES = {
+  "ASCAIN":                 { normal: "#4E79A7", intense: "#274B73" },
+  "BIARRITZ":                { normal: "#F28E2B", intense: "#B85E00" },
+  "CIBOURE":                 { normal: "#E15759", intense: "#992A2B" },
+  "HASPARREN":               { normal: "#76B7B2", intense: "#3F7D78" },
+  "HENDAYE":                 { normal: "#59A14F", intense: "#35692D" },
+  "MOUGUERRE":               { normal: "#EDC948", intense: "#B89412" },
+  "SAINT-PEE-SUR-NIVELLE":   { normal: "#B07AA1", intense: "#7A4A6E" },
+  "URRUGNE":                 { normal: "#FF9DA7", intense: "#C94F5C" }
+};
+const COULEUR_PAR_DEFAUT = { normal: "#888888", intense: "#444444" };
+
+function couleursCommune(commune) {
+  return COULEURS_COMMUNES[String(commune || "").toUpperCase()] || COULEUR_PAR_DEFAUT;
+}
+
+// ============================================================
+// Calques "paresseux" : le fichier (GeoJSON, etc.) n'est téléchargé qu'au premier clic
+// sur la case correspondante, jamais au chargement de la carte — et jamais re-téléchargé
+// ensuite (mis en cache en mémoire pour la durée de la session).
+// ============================================================
+const calquesParesseux = {};
+
+function declarerCalqueParesseux(nom, fonctionChargement) {
+  calquesParesseux[nom] = { charge: false, enCours: null, fonctionChargement };
+}
+
+async function activerCalqueParesseux(nom) {
+  const entree = calquesParesseux[nom];
+  if (!entree || entree.charge) return;
+  if (!entree.enCours) {
+    entree.enCours = entree.fonctionChargement();
+  }
+  try {
+    await entree.enCours;
+    entree.charge = true;
+  } catch (err) {
+    console.error(`Erreur chargement du calque paresseux '${nom}' :`, err);
+    entree.enCours = null; // permet de retenter au prochain clic
+  }
+}
+
+// Vérifie que le style "épuré" répond vraiment avant de s'en servir, sinon bascule sur
+// "gris" (confirmé fonctionnel) — évite une carte cassée si l'URL IGN change un jour.
+async function resoudreStyleFond() {
+  try {
+    const r = await fetch(STYLE_FOND_EPURE, { method: "GET" });
+    if (r.ok) return STYLE_FOND_EPURE;
+  } catch (e) {
+    // réseau/CORS indisponible → bascule silencieuse
+  }
+  console.warn("Widget carte : style IGN 'épuré' indisponible, bascule sur 'gris' (niveaux de gris).");
+  return STYLE_FOND_SECOURS;
+}
+
+// Centre approximatif (bbox) d'un FeatureCollection GeoJSON, pour placer le libellé ZAD.
+// Simplification volontaire (centre de la boîte englobante, pas un vrai centroïde
+// polygonal) : suffisant pour un petit polygone comme la ZAD Iraty.
+function centreApproximatifGeoJSON(geojson) {
+  let minLon = Infinity, minLat = Infinity, maxLon = -Infinity, maxLat = -Infinity;
+  const parcourir = coords => {
+    if (typeof coords[0] === "number") {
+      const [lon, lat] = coords;
+      if (lon < minLon) minLon = lon;
+      if (lon > maxLon) maxLon = lon;
+      if (lat < minLat) minLat = lat;
+      if (lat > maxLat) maxLat = lat;
+    } else {
+      coords.forEach(parcourir);
+    }
+  };
+  geojson.features.forEach(f => parcourir(f.geometry.coordinates));
+  return [(minLon + maxLon) / 2, (minLat + maxLat) / 2];
+}
+
+async function initCarte() {
+  const styleFond = STYLE_FOND_SECOURS; // test volontaire : bascule directe sur "gris"
+
+  map = new maplibregl.Map({
+    container: "map",
+    style: styleFond,
+    center: CENTRE_DEFAUT,
+    zoom: ZOOM_DEFAUT,
+    attributionControl: false
+  });
+  map.addControl(new maplibregl.AttributionControl({
+    customAttribution: "Fond de plan © IGN — Cadastre © DGFiP"
+  }));
+
+  await new Promise(resolve => map.on("load", resolve));
+
+  // --- Cadastre DGFiP (raster WMTS, inchangé) — ajouté caché, affiché seulement via la case ---
+  map.addSource("cadastre", {
+    type: "raster",
+    tiles: [
+      "https://data.geopf.fr/wmts?layer=CADASTRALPARCELS.PARCELLAIRE_EXPRESS&style=PCI%20vecteur&tilematrixset=PM_0_19&Service=WMTS&Request=GetTile&Version=1.0.0&Format=image/png&TileMatrix={z}&TileCol={x}&TileRow={y}"
+    ],
+    tileSize: 256,
+    minzoom: 0,
+    maxzoom: 22
+  });
+  map.addLayer({
+    id: "cadastre",
+    type: "raster",
+    source: "cadastre",
+    paint: { "raster-opacity": 0.75 },
+    layout: { visibility: "none" }
+  });
+
+  // --- ZAD Iraty (GeoJSON, paresseux : source/couches ajoutées seulement au 1er clic) ---
+  declarerCalqueParesseux("zad", async () => {
+    const res = await fetch("ZAD_IRATY.geojson");
+    const geojson = await res.json();
+
+    map.addSource("zad", { type: "geojson", data: geojson });
+    map.addLayer({
+      id: "zad-remplissage",
+      type: "fill",
+      source: "zad",
+      paint: { "fill-color": "#7a3ea1", "fill-opacity": 0.15 }
+    });
+    map.addLayer({
+      id: "zad-contour",
+      type: "line",
+      source: "zad",
+      paint: { "line-color": "#7a3ea1", "line-width": 2 }
+    });
+    // (aucun listener de clic ajouté sur ces couches → non interactif, comme avant)
+
+    const centre = centreApproximatifGeoJSON(geojson);
+    const div = document.createElement("div");
+    div.className = "label-zad";
+    div.textContent = "ZAD Iraty";
+    new maplibregl.Marker({ element: div }).setLngLat(centre).addTo(map);
+  });
+
+  // --- Marqueurs DIA (source GeoJSON reconstruite à chaque mise à jour Grist) ---
+  map.addSource("dia", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
+  map.addLayer({
+    id: "dia-cercles",
+    type: "circle",
+    source: "dia",
+    paint: {
+      "circle-radius":        ["case", ["get", "selectionne"], 9, 6],
+      "circle-color":         ["case", ["get", "selectionne"], ["get", "couleurIntense"], ["get", "couleurNormal"]],
+      "circle-opacity":       ["case", ["get", "selectionne"], 0.85, 0.55],
+      "circle-stroke-color":  ["case", ["get", "selectionne"], ["get", "couleurIntense"], ["get", "couleurNormal"]],
+      "circle-stroke-width":  ["case", ["get", "selectionne"], 2, 1.5],
+      "circle-stroke-opacity":["case", ["get", "selectionne"], 1, 0.75]
+    }
+  });
+
+  map.on("click", "dia-cercles", e => {
+    const f = e.features[0];
+    const rowId = f.properties.rowId;
+    appliquerSelectionVisuelle(rowId);
+    ouvrirPopup(rowId, f.geometry.coordinates, f.properties.popupHtml);
+    // Envoie la sélection à Grist (sens carte → tableau)
+    grist.setCursorPos({ rowId });
+  });
+  map.on("mouseenter", "dia-cercles", () => { map.getCanvas().style.cursor = "pointer"; });
+  map.on("mouseleave", "dia-cercles", () => { map.getCanvas().style.cursor = ""; });
+
+  // --- Contrôle cadastre / ZAD (haut droit) ---
+  class ControleCadastreZAD {
+    onAdd(mapInstance) {
+      this._map = mapInstance;
+      this._div = document.createElement("div");
+      this._div.className = "maplibregl-ctrl controle-cadastre";
+      this._div.innerHTML = `
+        <label><input type="checkbox" id="toggle-cadastre"> Cadastre</label>
+        <label><input type="checkbox" id="toggle-zad"> ZAD Iraty</label>
+      `;
+      return this._div;
+    }
+    onRemove() { this._div.remove(); this._map = undefined; }
+  }
+  map.addControl(new ControleCadastreZAD(), "top-right");
+
+  document.getElementById("toggle-cadastre").addEventListener("change", e => {
+    map.setLayoutProperty("cadastre", "visibility", e.target.checked ? "visible" : "none");
+  });
+
+  document.getElementById("toggle-zad").addEventListener("change", async e => {
+    const checkbox = e.target;
+    if (checkbox.checked) {
+      checkbox.disabled = true; // évite les double-clics pendant le chargement
+      await activerCalqueParesseux("zad");
+      checkbox.disabled = false;
+      if (checkbox.checked) {
+        ["zad-remplissage", "zad-contour"].forEach(id => map.setLayoutProperty(id, "visibility", "visible"));
+      }
+    } else if (calquesParesseux.zad.charge) {
+      ["zad-remplissage", "zad-contour"].forEach(id => map.setLayoutProperty(id, "visibility", "none"));
+    }
+  });
+
+  // --- Contrôle du compteur DIA (haut gauche) ---
+  class ControleStats {
+    onAdd(mapInstance) {
+      this._map = mapInstance;
+      this._div = document.createElement("div");
+      this._div.className = "maplibregl-ctrl panneau-stats-control";
+      this._div.id = "panneau-stats";
+      this._div.innerHTML = "Chargement...";
+      return this._div;
+    }
+    onRemove() { this._div.remove(); this._map = undefined; }
+  }
+  statsControl = new ControleStats();
+  map.addControl(statsControl, "top-left");
+}
+
+function assurerCarte() {
+  if (!cartePromise) cartePromise = initCarte();
+  return cartePromise;
+}
+
+function construirePopupHtml(r) {
+  const titre   = r[COL_TITRE]   || "Dossier";
+  const adresse = r[COL_ADRESSE] || r[COL_TERRAIN] || "";
+  const commune = r[COL_COMMUNE] || "";
+  const prixBrut = r[COL_PRIX];
+
+  let ligneprix = "";
+  if (prixBrut !== null && prixBrut !== undefined && prixBrut !== "") {
+    const prixNombre = parseFloat(String(prixBrut).replace(/\s/g, "").replace(",", "."));
+    const prixAffiche = !isNaN(prixNombre)
+      ? prixNombre.toLocaleString("fr-FR") + " €"
+      : prixBrut;
+    ligneprix = `<br><b>${prixAffiche}</b>`;
+  }
+
+  return `<b>${titre}</b><br>${adresse}<br><span class="popup-commune">${commune}</span>${ligneprix}`;
+}
+
+function ouvrirPopup(rowId, coordonnees, html) {
+  if (popupOuvert) popupOuvert.remove();
+  popupOuvert = new maplibregl.Popup()
+    .setLngLat(coordonnees)
+    .setHTML(html)
+    .addTo(map);
+}
+
+// --- Compteur DIA : nb en cours (calculé ici) + nb depuis le 01/01/2026 (déjà calculé
+// côté Grist par une colonne formule qui fait un lookup vers la table Compteurs_DIA,
+// elle-même recalculée chaque jour depuis iGeoDIA par le script Python) ---
+
+function calculerStats(records) {
+  const statsParCommune = {}; // { commune: { enCours: n, depuis2026: n } }
+
+  records.forEach(r => {
+    const commune = r[COL_COMMUNE] || "Inconnu";
+    if (!statsParCommune[commune]) {
+      statsParCommune[commune] = { enCours: 0, depuis2026: 0 };
+    }
+    statsParCommune[commune].enCours++;
+
+    // Valeur identique pour toutes les lignes d'une même commune (lookup Grist) :
+    // on la fixe plutôt que de l'additionner ligne par ligne.
+    const valeur = r[COL_DEPUIS_ANNEE];
+    if (typeof valeur === "number") {
+      statsParCommune[commune].depuis2026 = valeur;
+    }
+  });
+
+  return statsParCommune;
+}
+
+function afficherPanneau(statsParCommune) {
+  const panneau = document.getElementById("panneau-stats");
+  if (!panneau) return;
+
+  let html = "<b>DIA :<br>en cours / depuis 01/01/2026</b>";
+  Object.entries(statsParCommune)
+    .sort((a, b) => b[1].depuis2026 - a[1].depuis2026)
+    .forEach(([commune, n]) => {
+      const couleur = couleursCommune(commune).normal;
+      html += `<div class="ligne-commune"><span><span class="pastille" style="background:${couleur}"></span>${commune}</span><span>${n.enCours} / ${n.depuis2026}</span></div>`;
+    });
+
+  panneau.innerHTML = html;
+}
+
+// Reconstruit entièrement la source "dia" à partir des records Grist reçus. La ligne
+// sélectionnée est placée en dernier dans le tableau de features pour être dessinée
+// au-dessus des autres (équivalent du bringToFront() de Leaflet).
+function construireGeoJSON(records) {
+  const features = [];
+  let featureSelectionnee = null;
+
+  records.forEach(r => {
+    const lat = parseFloat(r[COL_LAT]);
+    const lon = parseFloat(r[COL_LON]);
+    if (!lat || !lon || isNaN(lat) || isNaN(lon)) return;
+
+    const commune = r[COL_COMMUNE];
+    const couleurs = couleursCommune(commune);
+    const estSelectionne = (r.id === rowIdSelectionne);
+
+    const feature = {
+      type: "Feature",
+      geometry: { type: "Point", coordinates: [lon, lat] },
+      properties: {
+        rowId: r.id,
+        selectionne: estSelectionne,
+        couleurNormal: couleurs.normal,
+        couleurIntense: couleurs.intense,
+        popupHtml: construirePopupHtml(r)
+      }
+    };
+
+    if (estSelectionne) featureSelectionnee = feature;
+    else features.push(feature);
+  });
+
+  if (featureSelectionnee) features.push(featureSelectionnee); // dessiné en dernier = au-dessus
+  return { type: "FeatureCollection", features };
+}
+
+function appliquerSelectionVisuelle(rowId) {
+  rowIdSelectionne = rowId;
+  map.getSource("dia").setData(construireGeoJSON(derniersRecords));
+}
+
+async function majMarqueurs(records) {
+  derniersRecords = records;
+  const geojson = construireGeoJSON(records);
+  map.getSource("dia").setData(geojson);
+
+  if (geojson.features.length > 0 && rowIdSelectionne === null) {
+    const bounds = new maplibregl.LngLatBounds();
+    geojson.features.forEach(f => bounds.extend(f.geometry.coordinates));
+    map.fitBounds(bounds, { padding: 30, maxZoom: 16 });
+  }
+
+  // Mise à jour du compteur DIA
+  afficherPanneau(calculerStats(records));
+}
+
+// ============================================================
+// Suivi de visite : compteur privé, jamais affiché sur la carte elle-même — seul le
+// propriétaire du document le consulte, dans la table Visites de Grist.
+//
+// Mécanisme d'auto-identification : ce widget n'a pas d'accès natif à "qui suis-je". La
+// table Participants porte une règle d'accès Lecture (user.Email == rec.Email) qui fait
+// qu'un fetchTable() ne renvoie QUE la ligne de la personne actuellement connectée — c'est
+// cette unique ligne qui sert à retrouver son nom/organisme.
+//
+// La table Visites porte une règle Créer (newRec.Email == user.Email) empêchant de créer
+// une ligne au nom d'un tiers, et une règle Lecture (rec.Email == user.Email) qui ne laisse
+// chacun relire que ses propres visites passées — juste assez pour la déduplication
+// ci-dessous, sans jamais exposer l'historique des autres personnes.
+//
+// Appelée une seule fois au chargement (pas à chaque grist.onRecords, qui se redéclenche
+// à chaque changement de données) et jamais bloquante pour l'affichage de la carte : tout
+// échec (pas de ligne Participants, règles pas encore posées, etc.) est simplement journalisé
+// dans la console et ignoré.
+// ============================================================
+async function enregistrerVisite() {
+  try {
+    const participants = await grist.docApi.fetchTable(TABLE_PARTICIPANTS);
+    if (!participants.id || participants.id.length === 0) {
+      console.warn("Widget carte : aucune ligne Participants pour cet utilisateur — visite non enregistrée.");
+      return;
+    }
+    const email      = participants[COL_PART_EMAIL][0];
+    const nom        = participants[COL_PART_NOM][0];
+    const organisme  = participants[COL_PART_ORGANISME][0];
+
+    // Anti-doublon : une visite déjà enregistrée aujourd'hui pour cet email n'est pas
+    // re-comptée (évite qu'un simple rechargement de page gonfle artificiellement le compteur)
+    const aujourdhui = new Date().toISOString().slice(0, 10);
+    const visites = await grist.docApi.fetchTable(TABLE_VISITES);
+    const dejaVisiteAujourdhui = (visites[COL_VISITE_EMAIL] || []).some((e, i) => {
+      if (e !== email) return false;
+      const timestamp = visites[COL_VISITE_DATE][i];
+      if (typeof timestamp !== "number") return false;
+      return new Date(timestamp * 1000).toISOString().slice(0, 10) === aujourdhui;
+    });
+    if (dejaVisiteAujourdhui) return;
+
+    const table = grist.getTable(TABLE_VISITES);
+    await table.create({
+      fields: {
+        [COL_VISITE_EMAIL]:     email,
+        [COL_VISITE_NOM]:       nom,
+        [COL_VISITE_ORGANISME]: organisme,
+        [COL_VISITE_DATE]:      Math.floor(Date.now() / 1000),
+      },
+    });
+    console.info("Widget carte : visite enregistrée pour", nom || email);
+  } catch (e) {
+    // Un souci de comptage ne doit jamais empêcher la carte de s'afficher
+    console.warn("Widget carte : enregistrement de la visite échoué (non bloquant) :", e);
+  }
+}
+
+// ============================================================
+// API Grist
+// ============================================================
+grist.ready({ requiredAccess: "full", allowSelectBy: true });
+
+// Appelée une seule fois au chargement, indépendamment du flux carte (onRecords/onRecord)
+enregistrerVisite();
+
+// Reçoit TOUTES les lignes visibles (s'actualise à chaque changement de données)
+grist.onRecords(records => {
+  assurerCarte().then(() => majMarqueurs(records));
+});
+
+// Reçoit la ligne actuellement sélectionnée/curseur dans le tableau (sens tableau → carte)
+grist.onRecord(record => {
+  assurerCarte().then(() => {
+    if (!record) return;
+    appliquerSelectionVisuelle(record.id);
+    const feature = derniersRecords.find(r => r.id === record.id);
+    const lat = feature && parseFloat(feature[COL_LAT]);
+    const lon = feature && parseFloat(feature[COL_LON]);
+    if (lat && lon && !isNaN(lat) && !isNaN(lon)) {
+      map.easeTo({ center: [lon, lat], zoom: Math.max(map.getZoom(), 15) });
+      ouvrirPopup(record.id, [lon, lat], construirePopupHtml(record));
+    }
+  });
+});
+
+window.addEventListener("load", () => { assurerCarte(); });
+</script>
+</body>
+</html>
